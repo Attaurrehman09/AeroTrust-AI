@@ -27,7 +27,7 @@ app.add_middleware(
 
 
 # ==========================================
-# OPENSKY OAUTH2 CONFIGURATION
+# OPENSKY CONFIGURATION
 # ==========================================
 
 OPENSKY_TOKEN_URL = (
@@ -54,10 +54,9 @@ def get_opensky_token():
     if not client_id or not client_secret:
         raise HTTPException(
             status_code=503,
-            detail="OpenSky credentials are not configured."
+            detail="OpenSky credentials are missing in Vercel."
         )
 
-    # OpenSky OAuth2 client credentials request
     form_data = urllib.parse.urlencode({
         "grant_type": "client_credentials",
         "client_id": client_id,
@@ -68,16 +67,23 @@ def get_opensky_token():
         OPENSKY_TOKEN_URL,
         data=form_data,
         headers={
-            "Content-Type": "application/x-www-form-urlencoded"
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json"
         },
         method="POST"
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+
+        with urllib.request.urlopen(request, timeout=20) as response:
             token_data = json.loads(response.read().decode())
 
-        _cached_token = token_data["access_token"]
+        access_token = token_data.get("access_token")
+
+        if not access_token:
+            raise ValueError("OpenSky response did not contain an access token.")
+
+        _cached_token = access_token
 
         _token_expires_at = time.time() + int(
             token_data.get("expires_in", 1800)
@@ -87,23 +93,42 @@ def get_opensky_token():
 
     except urllib.error.HTTPError as error:
 
-        error_body = error.read().decode(errors="replace")
+        status_code = error.code
 
-        print("OpenSky authentication HTTP error:", error.code)
-        print("OpenSky response:", error_body[:500])
+        try:
+            body = error.read().decode(errors="replace")
+            error_data = json.loads(body)
+            safe_error = (
+                error_data.get("error_description")
+                or error_data.get("error")
+                or "Authentication rejected"
+            )
+        except Exception:
+            safe_error = "Authentication request rejected"
+
+        print("OpenSky authentication HTTP status:", status_code)
+        print("OpenSky authentication message:", safe_error)
 
         raise HTTPException(
             status_code=502,
-            detail=f"OpenSky authentication failed (HTTP {error.code})."
+            detail={
+                "message": "OpenSky authentication failed.",
+                "upstream_status": status_code,
+                "reason": str(safe_error)[:250]
+            }
         )
 
     except Exception as error:
 
-        print("OpenSky authentication error:", repr(error))
+        print("OpenSky authentication exception:", repr(error))
 
         raise HTTPException(
             status_code=502,
-            detail="Unable to authenticate with OpenSky Network."
+            detail={
+                "message": "OpenSky authentication request failed.",
+                "error_type": type(error).__name__,
+                "reason": str(error)[:250]
+            }
         )
 
 
@@ -142,7 +167,7 @@ def home():
 
 
 # ==========================================
-# REAL-TIME AIRCRAFT TRACKING
+# OPENSKY LIVE FLIGHTS
 # ==========================================
 
 @app.get("/live-flights")
@@ -167,7 +192,7 @@ def live_flights(
     if area > 25:
         raise HTTPException(
             status_code=400,
-            detail="Please use a smaller aircraft search area."
+            detail="Search area exceeds the 25 square degree limit."
         )
 
     token = get_opensky_token()
@@ -195,35 +220,23 @@ def live_flights(
     except urllib.error.HTTPError as error:
 
         if error.code == 401:
-            global _cached_token, _token_expires_at
-            _cached_token = None
-            _token_expires_at = 0
-
-            raise HTTPException(
-                status_code=502,
-                detail="OpenSky access token was rejected. Please retry."
-            )
-
-        if error.code == 429:
-            raise HTTPException(
-                status_code=429,
-                detail="OpenSky API rate limit reached. Try again later."
-            )
-
-        print("OpenSky flight request error:", error.code)
+            _clear_token()
 
         raise HTTPException(
             status_code=502,
-            detail=f"OpenSky request failed with status {error.code}."
+            detail={
+                "message": "OpenSky aircraft data request failed.",
+                "upstream_status": error.code
+            }
         )
 
     except Exception as error:
 
-        print("OpenSky flight data error:", repr(error))
+        print("OpenSky aircraft request error:", repr(error))
 
         raise HTTPException(
             status_code=502,
-            detail="Unable to retrieve live aircraft data."
+            detail="Unable to retrieve aircraft data."
         )
 
     aircraft = []
@@ -238,7 +251,6 @@ def live_flights(
 
         altitude = state[13] if state[13] is not None else state[7]
         velocity = state[9]
-        heading = state[10]
 
         aircraft.append({
             "icao24": state[0],
@@ -257,7 +269,7 @@ def live_flights(
                 round(velocity * 3.6, 1)
                 if velocity is not None else None
             ),
-            "heading": heading,
+            "heading": state[10],
             "vertical_rate_ms": state[11],
             "last_contact": (
                 datetime.fromtimestamp(
@@ -280,6 +292,14 @@ def live_flights(
         },
         "aircraft": aircraft
     }
+
+
+def _clear_token():
+
+    global _cached_token, _token_expires_at
+
+    _cached_token = None
+    _token_expires_at = 0
 
 
 # ==========================================
