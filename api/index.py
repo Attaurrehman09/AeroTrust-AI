@@ -1,4 +1,13 @@
-from fastapi import FastAPI
+import os
+import json
+import time
+import urllib.parse
+import urllib.request
+import urllib.error
+
+from datetime import datetime, timezone
+
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -15,6 +24,71 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# OpenSky OAuth2 configuration
+
+OPENSKY_TOKEN_URL = (
+    "https://auth.opensky-network.org/auth/realms/opensky-network/"
+    "protocol/openid-connect/token"
+)
+
+OPENSKY_STATES_URL = "https://opensky-network.org/api/states/all"
+
+_cached_token = None
+_token_expires_at = 0
+
+
+def get_opensky_token():
+
+    global _cached_token, _token_expires_at
+
+    if _cached_token and time.time() < _token_expires_at - 60:
+        return _cached_token
+
+    client_id = os.getenv("OPENSKY_CLIENT_ID")
+    client_secret = os.getenv("OPENSKY_CLIENT_SECRET")
+
+    if not client_id or not client_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="OpenSky credentials are not configured."
+        )
+
+    form_data = urllib.parse.urlencode({
+        "grant_type": "client_credentials",
+        "client_id": client_id,
+        "client_secret": client_secret
+    }).encode()
+
+    request = urllib.request.Request(
+        OPENSKY_TOKEN_URL,
+        data=form_data,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded"
+        },
+        method="POST"
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            token_data = json.loads(response.read().decode())
+
+        _cached_token = token_data["access_token"]
+        _token_expires_at = time.time() + int(
+            token_data.get("expires_in", 1800)
+        )
+
+        return _cached_token
+
+    except Exception:
+        _cached_token = None
+        _token_expires_at = 0
+
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to authenticate with OpenSky Network."
+        )
 
 
 # Request models
@@ -46,6 +120,128 @@ def home():
     }
 
 
+# REAL-TIME AIRCRAFT TRACKING
+
+@app.get("/live-flights")
+def live_flights(
+    lamin: float = 24.5,
+    lamax: float = 25.8,
+    lomin: float = 54.5,
+    lomax: float = 56.0
+):
+
+    if not (
+        -90 <= lamin < lamax <= 90
+        and -180 <= lomin < lomax <= 180
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid geographical bounding box."
+        )
+
+    area = (lamax - lamin) * (lomax - lomin)
+
+    if area > 25:
+        raise HTTPException(
+            status_code=400,
+            detail="Please use a smaller aircraft search area."
+        )
+
+    token = get_opensky_token()
+
+    params = urllib.parse.urlencode({
+        "lamin": lamin,
+        "lamax": lamax,
+        "lomin": lomin,
+        "lomax": lomax
+    })
+
+    request = urllib.request.Request(
+        f"{OPENSKY_STATES_URL}?{params}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json"
+        }
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            data = json.loads(response.read().decode())
+
+    except urllib.error.HTTPError as error:
+        if error.code == 429:
+            raise HTTPException(
+                status_code=429,
+                detail="OpenSky API rate limit reached. Try again later."
+            )
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"OpenSky request failed with status {error.code}."
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to retrieve live aircraft data."
+        )
+
+    aircraft = []
+
+    for state in data.get("states") or []:
+
+        longitude = state[5]
+        latitude = state[6]
+
+        if longitude is None or latitude is None:
+            continue
+
+        altitude = state[13] if state[13] is not None else state[7]
+        velocity = state[9]
+        heading = state[10]
+
+        aircraft.append({
+            "icao24": state[0],
+            "callsign": (state[1] or "").strip(),
+            "origin_country": state[2],
+            "longitude": longitude,
+            "latitude": latitude,
+            "altitude_m": altitude,
+            "altitude_ft": (
+                round(altitude * 3.28084)
+                if altitude is not None else None
+            ),
+            "on_ground": state[8],
+            "velocity_ms": velocity,
+            "speed_kmh": (
+                round(velocity * 3.6, 1)
+                if velocity is not None else None
+            ),
+            "heading": heading,
+            "vertical_rate_ms": state[11],
+            "last_contact": (
+                datetime.fromtimestamp(
+                    state[4], timezone.utc
+                ).isoformat()
+                if state[4] else None
+            )
+        })
+
+    return {
+        "status": "live",
+        "source": "OpenSky Network",
+        "aircraft_count": len(aircraft),
+        "last_updated": datetime.now(timezone.utc).isoformat(),
+        "search_area": {
+            "lamin": lamin,
+            "lamax": lamax,
+            "lomin": lomin,
+            "lomax": lomax
+        },
+        "aircraft": aircraft
+    }
+
+
 # Equipment inspection records
 
 @app.get("/inspections")
@@ -62,7 +258,7 @@ def equipment_overview():
     return agent.get_equipment_overview()
 
 
-# Investigate a specific equipment item
+# Investigate equipment
 
 @app.post("/investigate-equipment")
 def investigate_equipment(request: EquipmentInvestigationRequest):
@@ -70,7 +266,7 @@ def investigate_equipment(request: EquipmentInvestigationRequest):
     return agent.investigate_equipment(request.equipment_name)
 
 
-# Generate equipment report
+# Equipment report
 
 @app.get("/equipment-report/{equipment_name}")
 def equipment_report(equipment_name: str):
@@ -100,8 +296,6 @@ def chat(request: ChatRequest):
 
     agent = AeroTrustAgent()
 
-    # Equipment investigation
-
     equipment_aliases = {
         "gpu": "Ground Power Unit",
         "ground power unit": "Ground Power Unit",
@@ -128,18 +322,12 @@ def chat(request: ChatRequest):
                 "equipment_analysis": result
             }
 
-    # General equipment overview
-
     if any(word in message for word in [
-        "inspection",
-        "equipment",
-        "maintenance",
-        "baggage",
-        "ground operations"
+        "inspection", "equipment", "maintenance",
+        "baggage", "ground operations"
     ]):
 
         overview = agent.get_equipment_overview()
-
         records = agent.inspections.to_dict(orient="records")
 
         return {
@@ -151,14 +339,8 @@ def chat(request: ChatRequest):
             "inspections": records
         }
 
-    # Flight risk analysis
-
     if any(word in message for word in [
-        "flight",
-        "delay",
-        "risk",
-        "weather",
-        "congestion"
+        "flight", "delay", "risk", "weather", "congestion"
     ]):
 
         if (
