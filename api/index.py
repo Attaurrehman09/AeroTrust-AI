@@ -1,7 +1,5 @@
-import os
 import json
-import time
-import urllib.parse
+import math
 import urllib.request
 import urllib.error
 
@@ -27,107 +25,74 @@ app.add_middleware(
 
 
 # ==========================================
-# OPENSKY CONFIGURATION
+# ADS-B.LOL LIVE FLIGHT CONFIGURATION
 # ==========================================
 
-OPENSKY_TOKEN_URL = (
-    "https://auth.opensky-network.org/auth/realms/opensky-network/"
-    "protocol/openid-connect/token"
-)
-
-OPENSKY_STATES_URL = "https://opensky-network.org/api/states/all"
-
-_cached_token = None
-_token_expires_at = 0
+ADSB_BASE_URL = "https://api.adsb.lol/v2"
 
 
-def get_opensky_token():
+def calculate_distance_nm(lat1, lon1, lat2, lon2):
+    """Calculate distance between two coordinates in nautical miles."""
 
-    global _cached_token, _token_expires_at
+    earth_radius_nm = 3440.065
 
-    if _cached_token and time.time() < _token_expires_at - 60:
-        return _cached_token
+    lat1 = math.radians(lat1)
+    lat2 = math.radians(lat2)
+    delta_lat = math.radians(lat2 - lat1)
+    delta_lon = math.radians(lon2 - lon1)
 
-    client_id = os.getenv("OPENSKY_CLIENT_ID")
-    client_secret = os.getenv("OPENSKY_CLIENT_SECRET")
+    a = (
+        math.sin(delta_lat / 2) ** 2
+        + math.cos(lat1)
+        * math.cos(lat2)
+        * math.sin(delta_lon / 2) ** 2
+    )
 
-    if not client_id or not client_secret:
-        raise HTTPException(
-            status_code=503,
-            detail="OpenSky credentials are missing in Vercel."
-        )
+    return earth_radius_nm * 2 * math.atan2(
+        math.sqrt(a),
+        math.sqrt(1 - a)
+    )
 
-    form_data = urllib.parse.urlencode({
-        "grant_type": "client_credentials",
-        "client_id": client_id,
-        "client_secret": client_secret
-    }).encode()
+
+def get_live_aircraft(latitude, longitude, distance_nm):
+    """Retrieve live aircraft from ADS-B.lol."""
+
+    url = (
+        f"{ADSB_BASE_URL}/lat/{latitude}/"
+        f"lon/{longitude}/dist/{distance_nm}"
+    )
 
     request = urllib.request.Request(
-        OPENSKY_TOKEN_URL,
-        data=form_data,
+        url,
         headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json"
-        },
-        method="POST"
+            "Accept": "application/json",
+            "User-Agent": "AeroTrust-AI/1.0"
+        }
     )
 
     try:
-
         with urllib.request.urlopen(request, timeout=20) as response:
-            token_data = json.loads(response.read().decode())
-
-        access_token = token_data.get("access_token")
-
-        if not access_token:
-            raise ValueError("OpenSky response did not contain an access token.")
-
-        _cached_token = access_token
-
-        _token_expires_at = time.time() + int(
-            token_data.get("expires_in", 1800)
-        )
-
-        return _cached_token
+            return json.loads(response.read().decode())
 
     except urllib.error.HTTPError as error:
-
-        status_code = error.code
-
-        try:
-            body = error.read().decode(errors="replace")
-            error_data = json.loads(body)
-            safe_error = (
-                error_data.get("error_description")
-                or error_data.get("error")
-                or "Authentication rejected"
-            )
-        except Exception:
-            safe_error = "Authentication request rejected"
-
-        print("OpenSky authentication HTTP status:", status_code)
-        print("OpenSky authentication message:", safe_error)
+        print("ADS-B.lol HTTP error:", error.code)
 
         raise HTTPException(
             status_code=502,
             detail={
-                "message": "OpenSky authentication failed.",
-                "upstream_status": status_code,
-                "reason": str(safe_error)[:250]
+                "message": "ADS-B.lol flight data request failed.",
+                "upstream_status": error.code
             }
         )
 
     except Exception as error:
-
-        print("OpenSky authentication exception:", repr(error))
+        print("ADS-B.lol connection error:", repr(error))
 
         raise HTTPException(
             status_code=502,
             detail={
-                "message": "OpenSky authentication request failed.",
-                "error_type": type(error).__name__,
-                "reason": str(error)[:250]
+                "message": "Unable to connect to live flight data.",
+                "error_type": type(error).__name__
             }
         )
 
@@ -159,7 +124,6 @@ class ChatRequest(BaseModel):
 
 @app.get("/")
 def home():
-
     return {
         "message": "AeroTrust AI API is running",
         "status": "online"
@@ -167,7 +131,7 @@ def home():
 
 
 # ==========================================
-# OPENSKY LIVE FLIGHTS
+# LIVE FLIGHTS — ADS-B.LOL
 # ==========================================
 
 @app.get("/live-flights")
@@ -187,119 +151,132 @@ def live_flights(
             detail="Invalid geographical bounding box."
         )
 
-    area = (lamax - lamin) * (lomax - lomin)
+    # Find the center of the requested geographical area.
+    center_lat = (lamin + lamax) / 2
+    center_lon = (lomin + lomax) / 2
 
-    if area > 25:
+    # Calculate the radius needed to cover all four corners.
+    corner_distances = [
+        calculate_distance_nm(center_lat, center_lon, lamin, lomin),
+        calculate_distance_nm(center_lat, center_lon, lamin, lomax),
+        calculate_distance_nm(center_lat, center_lon, lamax, lomin),
+        calculate_distance_nm(center_lat, center_lon, lamax, lomax)
+    ]
+
+    distance_nm = math.ceil(max(corner_distances))
+
+    if distance_nm < 1:
+        distance_nm = 1
+
+    # ADS-B.lol nearby-aircraft endpoint supports up to 250 NM.
+    if distance_nm > 250:
         raise HTTPException(
             status_code=400,
-            detail="Search area exceeds the 25 square degree limit."
+            detail=(
+                "Requested area is too large for one live-flight query. "
+                "Please select a smaller geographical area."
+            )
         )
 
-    token = get_opensky_token()
-
-    params = urllib.parse.urlencode({
-        "lamin": lamin,
-        "lamax": lamax,
-        "lomin": lomin,
-        "lomax": lomax
-    })
-
-    request = urllib.request.Request(
-        f"{OPENSKY_STATES_URL}?{params}",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json"
-        }
+    data = get_live_aircraft(
+        round(center_lat, 5),
+        round(center_lon, 5),
+        distance_nm
     )
-
-    try:
-
-        with urllib.request.urlopen(request, timeout=25) as response:
-            data = json.loads(response.read().decode())
-
-    except urllib.error.HTTPError as error:
-
-        if error.code == 401:
-            _clear_token()
-
-        raise HTTPException(
-            status_code=502,
-            detail={
-                "message": "OpenSky aircraft data request failed.",
-                "upstream_status": error.code
-            }
-        )
-
-    except Exception as error:
-
-        print("OpenSky aircraft request error:", repr(error))
-
-        raise HTTPException(
-            status_code=502,
-            detail="Unable to retrieve aircraft data."
-        )
 
     aircraft = []
 
-    for state in data.get("states") or []:
+    for plane in data.get("ac") or []:
 
-        longitude = state[5]
-        latitude = state[6]
+        latitude = plane.get("lat")
+        longitude = plane.get("lon")
 
-        if longitude is None or latitude is None:
+        # Ignore aircraft without a valid position.
+        if latitude is None or longitude is None:
             continue
 
-        altitude = state[13] if state[13] is not None else state[7]
-        velocity = state[9]
+        # Keep only aircraft inside the exact requested bounding box.
+        if not (
+            lamin <= latitude <= lamax
+            and lomin <= longitude <= lomax
+        ):
+            continue
+
+        altitude_baro = plane.get("alt_baro")
+        altitude_geom = plane.get("alt_geom")
+
+        altitude_ft = (
+            altitude_geom
+            if isinstance(altitude_geom, (int, float))
+            else altitude_baro
+            if isinstance(altitude_baro, (int, float))
+            else None
+        )
+
+        speed_knots = plane.get("gs")
+
+        heading = plane.get("track")
+
+        on_ground = altitude_baro == "ground"
 
         aircraft.append({
-            "icao24": state[0],
-            "callsign": (state[1] or "").strip(),
-            "origin_country": state[2],
-            "longitude": longitude,
+            "icao24": plane.get("hex"),
+            "callsign": (plane.get("flight") or "").strip(),
+            "registration": plane.get("r"),
+            "aircraft_type": plane.get("t"),
+
             "latitude": latitude,
-            "altitude_m": altitude,
+            "longitude": longitude,
+
             "altitude_ft": (
-                round(altitude * 3.28084)
-                if altitude is not None else None
+                round(altitude_ft)
+                if altitude_ft is not None
+                else None
             ),
-            "on_ground": state[8],
-            "velocity_ms": velocity,
+
+            "altitude_m": (
+                round(altitude_ft * 0.3048, 1)
+                if altitude_ft is not None
+                else None
+            ),
+
+            "on_ground": on_ground,
+
+            "speed_knots": speed_knots,
+
             "speed_kmh": (
-                round(velocity * 3.6, 1)
-                if velocity is not None else None
+                round(speed_knots * 1.852, 1)
+                if isinstance(speed_knots, (int, float))
+                else None
             ),
-            "heading": state[10],
-            "vertical_rate_ms": state[11],
-            "last_contact": (
-                datetime.fromtimestamp(
-                    state[4], timezone.utc
-                ).isoformat()
-                if state[4] else None
-            )
+
+            "heading": heading,
+
+            "vertical_rate_fpm": plane.get("baro_rate"),
+
+            "last_position_seconds_ago": plane.get("seen_pos"),
+
+            "last_message_seconds_ago": plane.get("seen")
         })
 
     return {
         "status": "live",
-        "source": "OpenSky Network",
+        "source": "ADS-B.lol",
         "aircraft_count": len(aircraft),
         "last_updated": datetime.now(timezone.utc).isoformat(),
+
         "search_area": {
             "lamin": lamin,
             "lamax": lamax,
             "lomin": lomin,
-            "lomax": lomax
+            "lomax": lomax,
+            "center_latitude": center_lat,
+            "center_longitude": center_lon,
+            "radius_nm": distance_nm
         },
+
         "aircraft": aircraft
     }
-
-
-def _clear_token():
-
-    global _cached_token, _token_expires_at
-
-    _cached_token = None
-    _token_expires_at = 0
 
 
 # ==========================================
