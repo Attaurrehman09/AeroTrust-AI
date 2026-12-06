@@ -1,7 +1,6 @@
 import os
 import json
 import time
-import base64
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -58,22 +57,18 @@ def get_opensky_token():
             detail="OpenSky credentials are not configured."
         )
 
-    credentials = f"{client_id}:{client_secret}"
-
-    encoded_credentials = base64.b64encode(
-        credentials.encode()
-    ).decode()
-
+    # OpenSky OAuth2 client credentials request
     form_data = urllib.parse.urlencode({
-        "grant_type": "client_credentials"
+        "grant_type": "client_credentials",
+        "client_id": client_id,
+        "client_secret": client_secret
     }).encode()
 
     request = urllib.request.Request(
         OPENSKY_TOKEN_URL,
         data=form_data,
         headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Authorization": f"Basic {encoded_credentials}"
+            "Content-Type": "application/x-www-form-urlencoded"
         },
         method="POST"
     )
@@ -92,11 +87,10 @@ def get_opensky_token():
 
     except urllib.error.HTTPError as error:
 
+        error_body = error.read().decode(errors="replace")
+
         print("OpenSky authentication HTTP error:", error.code)
-        print(
-            "OpenSky response:",
-            error.read().decode(errors="replace")[:500]
-        )
+        print("OpenSky response:", error_body[:500])
 
         raise HTTPException(
             status_code=502,
