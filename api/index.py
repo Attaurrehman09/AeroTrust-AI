@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import base64
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -26,7 +27,9 @@ app.add_middleware(
 )
 
 
-# OpenSky OAuth2 configuration
+# ==========================================
+# OPENSKY OAUTH2 CONFIGURATION
+# ==========================================
 
 OPENSKY_TOKEN_URL = (
     "https://auth.opensky-network.org/auth/realms/opensky-network/"
@@ -55,17 +58,22 @@ def get_opensky_token():
             detail="OpenSky credentials are not configured."
         )
 
+    credentials = f"{client_id}:{client_secret}"
+
+    encoded_credentials = base64.b64encode(
+        credentials.encode()
+    ).decode()
+
     form_data = urllib.parse.urlencode({
-        "grant_type": "client_credentials",
-        "client_id": client_id,
-        "client_secret": client_secret
+        "grant_type": "client_credentials"
     }).encode()
 
     request = urllib.request.Request(
         OPENSKY_TOKEN_URL,
         data=form_data,
         headers={
-            "Content-Type": "application/x-www-form-urlencoded"
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Authorization": f"Basic {encoded_credentials}"
         },
         method="POST"
     )
@@ -75,15 +83,29 @@ def get_opensky_token():
             token_data = json.loads(response.read().decode())
 
         _cached_token = token_data["access_token"]
+
         _token_expires_at = time.time() + int(
             token_data.get("expires_in", 1800)
         )
 
         return _cached_token
 
-    except Exception:
-        _cached_token = None
-        _token_expires_at = 0
+    except urllib.error.HTTPError as error:
+
+        print("OpenSky authentication HTTP error:", error.code)
+        print(
+            "OpenSky response:",
+            error.read().decode(errors="replace")[:500]
+        )
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"OpenSky authentication failed (HTTP {error.code})."
+        )
+
+    except Exception as error:
+
+        print("OpenSky authentication error:", repr(error))
 
         raise HTTPException(
             status_code=502,
@@ -91,7 +113,9 @@ def get_opensky_token():
         )
 
 
-# Request models
+# ==========================================
+# REQUEST MODELS
+# ==========================================
 
 class FlightRiskRequest(BaseModel):
     delay_minutes: int
@@ -110,17 +134,22 @@ class ChatRequest(BaseModel):
     congestion: str | None = None
 
 
-# Home
+# ==========================================
+# HOME
+# ==========================================
 
 @app.get("/")
 def home():
+
     return {
         "message": "AeroTrust AI API is running",
         "status": "online"
     }
 
 
+# ==========================================
 # REAL-TIME AIRCRAFT TRACKING
+# ==========================================
 
 @app.get("/live-flights")
 def live_flights(
@@ -165,22 +194,39 @@ def live_flights(
     )
 
     try:
+
         with urllib.request.urlopen(request, timeout=25) as response:
             data = json.loads(response.read().decode())
 
     except urllib.error.HTTPError as error:
+
+        if error.code == 401:
+            global _cached_token, _token_expires_at
+            _cached_token = None
+            _token_expires_at = 0
+
+            raise HTTPException(
+                status_code=502,
+                detail="OpenSky access token was rejected. Please retry."
+            )
+
         if error.code == 429:
             raise HTTPException(
                 status_code=429,
                 detail="OpenSky API rate limit reached. Try again later."
             )
 
+        print("OpenSky flight request error:", error.code)
+
         raise HTTPException(
             status_code=502,
             detail=f"OpenSky request failed with status {error.code}."
         )
 
-    except Exception:
+    except Exception as error:
+
+        print("OpenSky flight data error:", repr(error))
+
         raise HTTPException(
             status_code=502,
             detail="Unable to retrieve live aircraft data."
@@ -242,44 +288,63 @@ def live_flights(
     }
 
 
-# Equipment inspection records
+# ==========================================
+# EQUIPMENT INSPECTIONS
+# ==========================================
 
 @app.get("/inspections")
 def get_inspections():
+
     agent = AeroTrustAgent()
+
     return agent.inspections.to_dict(orient="records")
 
 
-# Equipment overview
+# ==========================================
+# EQUIPMENT OVERVIEW
+# ==========================================
 
 @app.get("/equipment-overview")
 def equipment_overview():
+
     agent = AeroTrustAgent()
+
     return agent.get_equipment_overview()
 
 
-# Investigate equipment
+# ==========================================
+# INVESTIGATE EQUIPMENT
+# ==========================================
 
 @app.post("/investigate-equipment")
 def investigate_equipment(request: EquipmentInvestigationRequest):
+
     agent = AeroTrustAgent()
+
     return agent.investigate_equipment(request.equipment_name)
 
 
-# Equipment report
+# ==========================================
+# EQUIPMENT REPORT
+# ==========================================
 
 @app.get("/equipment-report/{equipment_name}")
 def equipment_report(equipment_name: str):
+
     agent = AeroTrustAgent()
+
     return {
         "report": agent.generate_report(equipment_name)
     }
 
 
-# Flight risk prediction
+# ==========================================
+# FLIGHT RISK PREDICTION
+# ==========================================
 
 @app.post("/predict-risk")
 def flight_risk(request: FlightRiskRequest):
+
     return predict_flight_risk(
         request.delay_minutes,
         request.weather,
@@ -287,7 +352,9 @@ def flight_risk(request: FlightRiskRequest):
     )
 
 
-# AeroTrust AI Assistant
+# ==========================================
+# AEROTRUST AI ASSISTANT
+# ==========================================
 
 @app.post("/chat")
 def chat(request: ChatRequest):
@@ -323,11 +390,15 @@ def chat(request: ChatRequest):
             }
 
     if any(word in message for word in [
-        "inspection", "equipment", "maintenance",
-        "baggage", "ground operations"
+        "inspection",
+        "equipment",
+        "maintenance",
+        "baggage",
+        "ground operations"
     ]):
 
         overview = agent.get_equipment_overview()
+
         records = agent.inspections.to_dict(orient="records")
 
         return {
@@ -340,7 +411,11 @@ def chat(request: ChatRequest):
         }
 
     if any(word in message for word in [
-        "flight", "delay", "risk", "weather", "congestion"
+        "flight",
+        "delay",
+        "risk",
+        "weather",
+        "congestion"
     ]):
 
         if (
@@ -348,6 +423,7 @@ def chat(request: ChatRequest):
             or request.weather is None
             or request.congestion is None
         ):
+
             return {
                 "reply": (
                     "Please provide delay_minutes, weather, "
